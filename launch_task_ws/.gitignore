@@ -1,0 +1,7 @@
+build/
+install/
+log/
+__pycache__/
+*.pyc
+monitor_log.txt
+docs/screenshots/*.tmp.png

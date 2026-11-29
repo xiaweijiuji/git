@@ -1,0 +1,25 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>demo_bringup</name>
+  <version>0.1.0</version>
+  <description>
+    Pure launch package: holds every launch file of the event-chain demo and
+    depends at runtime on the two node packages it starts.
+  </description>
+  <maintainer email="jiuji@ubuntu.local">jiuji</maintainer>
+  <license>Apache-2.0</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <!-- 运行时依赖：本包只写 launch，真正被启动的节点来自这两个包。 -->
+  <exec_depend>demo_nodes_cpp</exec_depend>
+  <exec_depend>demo_monitor</exec_depend>
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+  <exec_depend>ros2launch</exec_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

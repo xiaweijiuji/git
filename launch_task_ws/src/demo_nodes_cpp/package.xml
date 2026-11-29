@@ -1,0 +1,22 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>demo_nodes_cpp</name>
+  <version>0.1.0</version>
+  <description>
+    Minimal talker/listener pair used to demonstrate launch event chains.
+    talker publishes 10 messages at 1 Hz then exits with code 0;
+    listener never exits on its own and is closed by the launch event system.
+  </description>
+  <maintainer email="jiuji@ubuntu.local">jiuji</maintainer>
+  <license>Apache-2.0</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <depend>rclcpp</depend>
+  <depend>std_msgs</depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>
