@@ -58,7 +58,11 @@ bash ~/tf_ws/src/tf_homework/tools/verify.sh
 tf_homework/
 ├── package.xml
 ├── CMakeLists.txt
-├── src/
+├── include/tf_homework/             # 类声明（.hpp）
+│   ├── static_tf_broadcaster.hpp    # 题目 1
+│   ├── dynamic_tf_broadcaster.hpp   # 题目 2
+│   └── tf_listener.hpp              # 题目 3
+├── src/                             # 实现（.cpp）
 │   ├── static_tf_broadcaster.cpp    # 题目 1
 │   ├── dynamic_tf_broadcaster.cpp   # 题目 2
 │   └── tf_listener.cpp              # 题目 3
@@ -70,8 +74,12 @@ tf_homework/
 │   └── dynamic_demo.rviz            # Fixed Frame = world（俯视）
 ├── scripts/
 │   └── drive_turtle.py              # 可选：不用键盘也能让乌龟跑起来
+├── tools/
+│   └── verify.sh                    # 一键自检
 └── docs/                            # 截图 + 效果录屏
 ```
+
+每个题目都是「`include/*.hpp` 放类声明 + `src/*.cpp` 放实现」的两文件结构。
 
 ---
 
@@ -87,40 +95,66 @@ ros2 launch tf_homework static_demo.launch.py
 ros2 run tf_homework static_tf_broadcaster
 ```
 
-### 2.2 代码按顺序拆开讲 `src/static_tf_broadcaster.cpp`
+### 2.2 代码按顺序拆开讲
 
-**第 1 块 —— 头文件**
+代码按 ROS 2 惯例拆成「声明」和「实现」两个文件：
+
+| 文件 | 放什么 |
+|---|---|
+| `include/tf_homework/static_tf_broadcaster.hpp` | 类声明：继承谁、有哪些成员函数和成员变量 |
+| `src/static_tf_broadcaster.cpp` | 构造函数、成员函数的实现，以及 `main()` |
+
+**第 1 块 —— 头文件：守护宏 + 依赖**
 
 ```cpp
+#ifndef TF_HOMEWORK__STATIC_TF_BROADCASTER_HPP_
+#define TF_HOMEWORK__STATIC_TF_BROADCASTER_HPP_
+
 #include <memory>
 
 #include "rclcpp/rclcpp.hpp"
-#include "geometry_msgs/msg/transform_stamped.hpp"
-#include "tf2/LinearMath/Quaternion.h"
 #include "tf2_ros/static_transform_broadcaster.h"
 ```
+
+`#ifndef` / `#define` 是头文件守护宏，防止同一个头文件被重复展开（ROS 2 代码风格统一这么写，不写 `#pragma once`）。
 
 | 头文件 | 作用 |
 |---|---|
 | `rclcpp/rclcpp.hpp` | ROS 2 的 C++ 客户端库：节点、日志、spin |
-| `geometry_msgs/msg/transform_stamped.hpp` | 要发出去的消息类型 `TransformStamped`（**带时间戳和父子坐标系**的变换） |
-| `tf2/LinearMath/Quaternion.h` | 四元数 + `setRPY()`，用来把「角度」变成 tf 要的「四元数」 |
 | `tf2_ros/static_transform_broadcaster.h` | 静态广播器本体 |
+| `<memory>` | `std::shared_ptr` |
+
+要发出去的消息类型 `TransformStamped`（`geometry_msgs/msg/transform_stamped.hpp`）和四元数（`tf2/LinearMath/Quaternion.h`）只在实现里用，
+所以这两个 include 放在 `.cpp`，头文件里不出现 —— 实现改动不会牵动所有包含这个头文件的地方。
 
 > 注意别和 `tf2_ros/transform_broadcaster.h`（动态的）搞混，两个类完全不同。
 
 **第 2 块 —— 节点类与构造函数**
 
+声明（`static_tf_broadcaster.hpp`）：
+
 ```cpp
 class StaticTfBroadcaster : public rclcpp::Node
 {
 public:
-  StaticTfBroadcaster()
-  : Node("static_tf_broadcaster")
-  {
-    tf_broadcaster_ = std::make_shared<tf2_ros::StaticTransformBroadcaster>(this);
-    publish_static_transform();
-  }
+  StaticTfBroadcaster();
+
+private:
+  void publish_static_transform();
+
+  std::shared_ptr<tf2_ros::StaticTransformBroadcaster> tf_broadcaster_;
+};
+```
+
+实现（`static_tf_broadcaster.cpp`，成员函数用「类名::函数名」的形式定义）：
+
+```cpp
+StaticTfBroadcaster::StaticTfBroadcaster()
+: Node("static_tf_broadcaster")
+{
+  tf_broadcaster_ = std::make_shared<tf2_ros::StaticTransformBroadcaster>(this);
+  publish_static_transform();
+}
 ```
 
 - `Node("static_tf_broadcaster")`：节点名，`ros2 node list` 里看到的就是它。
@@ -271,27 +305,53 @@ ros2 run turtlesim turtle_teleop_key
 python3 scripts/drive_turtle.py
 ```
 
-### 3.2 代码按顺序拆开讲 `src/dynamic_tf_broadcaster.cpp`
+### 3.2 代码按顺序拆开讲
 
-**第 1 块 —— 头文件**
+| 文件 | 放什么 |
+|---|---|
+| `include/tf_homework/dynamic_tf_broadcaster.hpp` | 类声明 |
+| `src/dynamic_tf_broadcaster.cpp` | 构造函数、位姿回调、`main()` |
+
+**第 1 块 —— 头文件：守护宏 + 依赖**
 
 ```cpp
-#include <functional>
+#ifndef TF_HOMEWORK__DYNAMIC_TF_BROADCASTER_HPP_
+#define TF_HOMEWORK__DYNAMIC_TF_BROADCASTER_HPP_
+
 #include <memory>
 
 #include "rclcpp/rclcpp.hpp"
-#include "geometry_msgs/msg/transform_stamped.hpp"
-#include "tf2/LinearMath/Quaternion.h"
 #include "tf2_ros/transform_broadcaster.h"   // 注意：没有 Static
 #include "turtlesim/msg/pose.hpp"
 ```
 
 `turtlesim/msg/pose.hpp` 就是作业附里说的 `#include <turtlesim/msg/pose.hpp>`。
+它必须留在头文件里，因为成员变量 `rclcpp::Subscription<turtlesim::msg::Pose>` 的类型依赖它；
+而 `geometry_msgs/msg/transform_stamped.hpp`、`tf2/LinearMath/Quaternion.h`、`<functional>` 只在实现里用，放在 `.cpp`。
 
 **第 2 块 —— 构造函数：广播器 + 订阅**
 
+声明（`dynamic_tf_broadcaster.hpp`）：
+
 ```cpp
-DynamicTfBroadcaster()
+class DynamicTfBroadcaster : public rclcpp::Node
+{
+public:
+  DynamicTfBroadcaster();
+
+private:
+  void on_pose(const turtlesim::msg::Pose::SharedPtr msg);
+
+  std::shared_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
+  rclcpp::Subscription<turtlesim::msg::Pose>::SharedPtr pose_sub_;
+  long count_ = 0;
+};
+```
+
+实现（`dynamic_tf_broadcaster.cpp`）：
+
+```cpp
+DynamicTfBroadcaster::DynamicTfBroadcaster()
 : Node("dynamic_tf_broadcaster")
 {
   tf_broadcaster_ = std::make_shared<tf2_ros::TransformBroadcaster>(this);
@@ -311,7 +371,7 @@ DynamicTfBroadcaster()
 **第 3 块 —— 回调里把 Pose 翻译成 TransformStamped**
 
 ```cpp
-void on_pose(const turtlesim::msg::Pose::SharedPtr msg)
+void DynamicTfBroadcaster::on_pose(const turtlesim::msg::Pose::SharedPtr msg)
 {
   geometry_msgs::msg::TransformStamped t;
   t.header.stamp    = this->get_clock()->now();   // Pose 没有 header，只能取当前时间
@@ -360,10 +420,18 @@ void on_pose(const turtlesim::msg::Pose::SharedPtr msg)
 **第 7 块 —— main**
 
 ```cpp
-rclcpp::init(argc, argv);
-rclcpp::spin(std::make_shared<DynamicTfBroadcaster>());   // 一直转，等着收消息
-rclcpp::shutdown();
+int main(int argc, char ** argv)
+{
+  rclcpp::init(argc, argv);
+  auto node = std::make_shared<DynamicTfBroadcaster>();
+  rclcpp::spin(node);                    // 一直转，等着收消息
+  rclcpp::shutdown();
+  return 0;
+}
 ```
+
+和题目 1 的 `main` 一个写法：先把节点 `new` 出来存进 `node`，再交给 `spin`，
+这样 `node` 的生命周期一目了然，而不是把 `std::make_shared` 藏在 `spin()` 的参数里。
 
 ### 3.3 验证（本机实测输出）
 
@@ -438,28 +506,53 @@ tf_buffer_->lookupTransform(target_frame, source_frame, time);
 `tf2_echo` 的参数顺序和它一致：**第一个是 target，第二个是 source**，
 所以 `tf2_echo base_link laser` 才打印出正的 0.35/0.18。
 
-### 4.2 代码按顺序拆开讲 `src/tf_listener.cpp`
+### 4.2 代码按顺序拆开讲
 
-**第 1 块 —— 头文件**
+| 文件 | 放什么 |
+|---|---|
+| `include/tf_homework/tf_listener.hpp` | 类声明 |
+| `src/tf_listener.cpp` | 构造函数、查询回调、`main()` |
+
+**第 1 块 —— 头文件：守护宏 + 依赖**
 
 ```cpp
-#include <chrono>
+#ifndef TF_HOMEWORK__TF_LISTENER_HPP_
+#define TF_HOMEWORK__TF_LISTENER_HPP_
+
+#include <memory>
 
 #include "rclcpp/rclcpp.hpp"
-#include "geometry_msgs/msg/transform_stamped.hpp"
-#include "tf2/LinearMath/Matrix3x3.h"
-#include "tf2/LinearMath/Quaternion.h"
-#include "tf2/time.h"
 #include "tf2_ros/buffer.h"
 #include "tf2_ros/transform_listener.h"
 ```
 
-`Matrix3x3.h` 用来把四元数转成 RPY（人看角度比看四元数直观）。
+缓冲区（`tf2_ros::Buffer`）和监听器（`tf2_ros::TransformListener`）是成员变量，所以这两个头文件必须在 `.hpp` 里；
+查询时才用到的 `tf2/LinearMath/Matrix3x3.h`（四元数转 RPY）、`tf2/time.h`（`TimePointZero`）、`<chrono>`（`1s`）放在 `.cpp`。
 
 **第 2 块 —— 构造函数：Buffer + Listener + 定时器**
 
+声明（`tf_listener.hpp`）：
+
 ```cpp
-TfListener() : Node("tf_listener")
+class TfListener : public rclcpp::Node
+{
+public:
+  TfListener();
+
+private:
+  void on_timer();
+
+  std::unique_ptr<tf2_ros::Buffer> tf_buffer_;
+  std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
+  rclcpp::TimerBase::SharedPtr timer_;
+};
+```
+
+实现（`tf_listener.cpp`）：
+
+```cpp
+TfListener::TfListener()
+: Node("tf_listener")
 {
   tf_buffer_   = std::make_unique<tf2_ros::Buffer>(this->get_clock());
   tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
@@ -478,7 +571,7 @@ TfListener() : Node("tf_listener")
 **第 3 块 —— 查询**
 
 ```cpp
-void on_timer()
+void TfListener::on_timer()
 {
   geometry_msgs::msg::TransformStamped t;
   try {
