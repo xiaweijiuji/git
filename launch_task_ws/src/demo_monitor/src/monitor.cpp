@@ -1,7 +1,9 @@
 // monitor: 被 launch 事件链"唤醒"的旁观者节点。
 //   1) 启动时打印一条醒目的 banner（含 pid），证明它确实是被事件链启动的；
 //   2) 订阅 topic，把收到的每条消息追加写入 monitor_log.txt（可用参数 log_path 改）；
-//   3) 捕获 SIGINT，在被关闭时打印一条 graceful 日志，然后以退出码 0 正常结束。
+//   3) 满足任一条件就主动 rclcpp::shutdown() 并正常返回（退出码 0）：
+//        · 启动后运行满 15 秒（补充说明二选一，本项目选这条）
+//        · 捕获到 SIGINT
 #include <unistd.h>
 
 #include <chrono>
@@ -20,6 +22,8 @@ namespace
 {
 constexpr const char * kTopic = "chatter";   // 可被 launch remapping 覆盖
 constexpr size_t kQueueDepth = 10;
+// 补充说明给的二选一：启动满 15 秒自动退出。本项目选这条（不依赖是否收到消息）。
+constexpr auto kAutoExitAfter = std::chrono::seconds(15);
 
 // 信号处理器里只能做 async-signal-safe 的事：这里只翻转一个标志位。
 volatile std::sig_atomic_t g_shutdown_requested = 0;
@@ -34,7 +38,7 @@ class Monitor : public rclcpp::Node
 {
 public:
   Monitor()
-  : Node("monitor"), received_(0)
+  : Node("monitor"), received_(0), start_(std::chrono::steady_clock::now())
   {
     log_path_ = this->declare_parameter<std::string>("log_path", "monitor_log.txt");
     open_log();
@@ -42,7 +46,7 @@ public:
     subscription_ = this->create_subscription<std_msgs::msg::String>(
       kTopic, kQueueDepth, std::bind(&Monitor::on_message, this, std::placeholders::_1));
 
-    // 100 ms 轮询标志位：信号处理本身不碰日志/ROS，避免在信号上下文里做事。
+    // 100 ms 轮询：既看 SIGINT 标志位，也看"15 秒寿命"是否到点。
     ticker_ = this->create_wall_timer(
       std::chrono::milliseconds(100), std::bind(&Monitor::check_shutdown, this));
 
@@ -50,6 +54,10 @@ public:
       this->get_logger(),
       "[monitor] started, pid=%d, topic='%s', log='%s'",
       static_cast<int>(::getpid()), subscription_->get_topic_name(), log_abs_path_.c_str());
+    RCLCPP_INFO(
+      this->get_logger(),
+      "[monitor] exit policy: %d s lifetime or SIGINT, whichever comes first",
+      static_cast<int>(kAutoExitAfter.count()));
   }
 
   ~Monitor() override
@@ -84,12 +92,25 @@ private:
 
   void check_shutdown()
   {
-    if (g_shutdown_requested == 0) {
+    if (g_shutdown_requested != 0) {
+      shutdown_gracefully("SIGINT received");
       return;
     }
+    // 补充说明：monitor 必须能自己退出。到点就走，不等消息、不等 launch 来关。
+    if (std::chrono::steady_clock::now() - start_ >= kAutoExitAfter) {
+      shutdown_gracefully("15 s lifetime reached");
+    }
+  }
+
+  void shutdown_gracefully(const char * reason)
+  {
+    if (shutting_down_) {
+      return;   // 两条退出路径可能同时命中，只走一次
+    }
+    shutting_down_ = true;
     RCLCPP_INFO(
       this->get_logger(),
-      "[monitor] shutting down gracefully (SIGINT received, %d messages logged)", received_);
+      "[monitor] shutting down gracefully (%s, %d messages logged)", reason, received_);
     if (log_.is_open()) {
       log_.flush();
       log_.close();
@@ -101,8 +122,10 @@ private:
   std::string log_abs_path_;
   std::ofstream log_;
   int received_;
+  std::chrono::steady_clock::time_point start_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr subscription_;
   rclcpp::TimerBase::SharedPtr ticker_;
+  bool shutting_down_{false};
 };
 
 int main(int argc, char ** argv)

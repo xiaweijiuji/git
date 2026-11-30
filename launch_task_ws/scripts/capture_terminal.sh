@@ -33,6 +33,10 @@ cleanup_strays () {
 shot () {
   local name="$1" wait_s="$2" rows="$3"
   local png="$OUT/$name.png"
+  # 只重拍某一张：ONLY=03 bash scripts/capture_terminal.sh
+  if [ -n "${ONLY:-}" ] && [[ "$name" != "$ONLY"* ]]; then
+    return 0
+  fi
   rm -f "$png"
   xvfb-run -a -s "-screen 0 1700x1250x24" bash -c "
     xterm -geometry 190x${rows}+0+0 -fa 'DejaVu Sans Mono' -fs 10 \
@@ -89,7 +93,7 @@ ros2 launch demo_bringup chain.launch.py
 echo
 echo "[launch finished by itself, exit code: \$?]"
 EOF
-shot 03_chain 32 40
+shot 03_chain 34 56
 
 # 04 chain use_logger:=false
 cat > "$SCN" <<EOF
@@ -133,7 +137,7 @@ cat monitor_log.txt
 echo
 echo "[launch finished by itself, exit code: \$?]"
 EOF
-shot 06_stack_and_log 32 60
+shot 06_stack_and_log 40 72
 
 rm -f "$SCN"
 ls -la "$OUT"

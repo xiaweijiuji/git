@@ -7,7 +7,7 @@
     listener 退出
         └─ OnProcessExit(listener) -> 延时 3 s 启动 monitor（use_logger:=true 时）
     monitor 启动
-        └─ OnProcessStart(monitor) -> 5 s 后给 monitor 发 SIGINT
+        └─ OnProcessStart(monitor) -> 5 s 后给 monitor 发 SIGINT（它自身另有 15 s 自退兜底）
     monitor 收到 SIGINT -> 打印 graceful 日志 -> 退出(0)
         └─ OnProcessExit(monitor)  -> LogInfo + EmitEvent(Shutdown())
     整个 launch 自动结束
@@ -128,7 +128,9 @@ def generate_launch_description():
         DeclareLaunchArgument('monitor_delay', default_value='3.0',
                               description='listener 退出后等几秒再启动 monitor'),
         DeclareLaunchArgument('monitor_lifetime', default_value='5.0',
-                              description='monitor 启动后存活多少秒被事件链关闭'),
+                              description='monitor 启动后存活多少秒被事件链关闭。'
+                                          'monitor 自身还有 15 s 自退兜底；这里刻意提前关它，'
+                                          '用来演示"事件关闭单个进程"这条路径'),
 
         talker,
         listener,

@@ -12,7 +12,7 @@
 | 进阶 5：use_logger + IfCondition | `chain.launch.py` → 截图 `03` / `04` 对比 |
 | 挑战 6：IncludeLaunchDescription | `stack.launch.py` → 截图 `06` |
 | 挑战 7：launch vs lifecycle | `docs/lifecycle-vs-launch-events.md` |
-| 验收 4：monitor_log.txt | 截图 `06` 底部 10 行 |
+| 验收 4：monitor 写文件 | `stack.launch.py` 跑完看 `monitor_log.txt`（截图 `06`）；chain 只看 monitor 启停日志 |
 
 后面正文按功能顺序逐块讲代码，最后第 11 节是同一张对照表的明细版（多一列"证据"）。
 
@@ -248,15 +248,16 @@ void report_shutdown() const
 
 ---
 
-## 3. 功能三：monitor —— 醒目的启动日志 + 消息落盘 + 优雅关闭
+## 3. 功能三：monitor —— 醒目的启动日志 + 消息落盘 + 自己退出
 
-### 3.1 三个需求点怎么落到代码上
+### 3.1 需求点怎么落到代码上
 
 | 需求 | 实现 |
 | --- | --- |
 | 启动时打印醒目日志（含 pid） | `RCLCPP_INFO(..., "[monitor] started, pid=%d, topic='%s', log='%s'", getpid(), ...)` |
 | 收到的每条消息追加写入文本文件 | `std::ofstream` + `std::ios::app`，每条写完 `flush()` |
-| 捕获 SIGINT 并打印关闭日志 | `std::signal(SIGINT, on_sigint)` 只置标志位；100 ms 定时器里做真正的收尾 |
+| **启动满 15 秒自动退出**（补充说明二选一，本项目选这条） | `steady_clock` 记下启动时刻，100 ms 定时器里比较是否到 15 s |
+| 捕获 SIGINT 后打印关闭日志**并主动退出** | `std::signal(SIGINT, on_sigint)` 只置标志位；100 ms 定时器里做真正的收尾 |
 
 ### 3.2 代码逐块解释
 
@@ -273,12 +274,13 @@ void on_sigint(int /*signum*/)
 
 - 信号处理器运行在**中断上下文**里，能安全做的只有"写一个 `volatile sig_atomic_t`"。在里面调 `RCLCPP_INFO`、`std::ofstream::flush`、`malloc` 都可能死锁（它们是 async-signal-unsafe）。
 - 所以处理器只翻标志位，真正的"打印日志 + 关文件 + shutdown"放到普通线程的定时器里去执行。这是本项目里最容易写错的一处。
+- 定时器同时负责另一条退出路径："启动满 15 秒"（见块 5）。两条路谁先到谁生效，所以 monitor 既不会因为没人发消息而永久挂着，也不会因为没人来关它而退出不了。
 
 **块 2：构造——参数、打开日志、订阅、轮询定时器**
 
 ```cpp
 Monitor()
-: Node("monitor"), received_(0)
+: Node("monitor"), received_(0), start_(std::chrono::steady_clock::now())
 {
   log_path_ = this->declare_parameter<std::string>("log_path", "monitor_log.txt");
   open_log();
@@ -286,15 +288,20 @@ Monitor()
   subscription_ = this->create_subscription<std_msgs::msg::String>(
     kTopic, kQueueDepth, std::bind(&Monitor::on_message, this, std::placeholders::_1));
 
+  // 100 ms 轮询：既看 SIGINT 标志位，也看"15 秒寿命"是否到点。
   ticker_ = this->create_wall_timer(
     std::chrono::milliseconds(100), std::bind(&Monitor::check_shutdown, this));
-  ...
+
+  RCLCPP_INFO(..., "[monitor] started, pid=%d, ...");
+  RCLCPP_INFO(..., "[monitor] exit policy: %d s lifetime or SIGINT, whichever comes first", ...);
 }
 ```
 
+- `start_(std::chrono::steady_clock::now())` 记下启动时刻，用 `steady_clock` 而不是系统时间：它是单调时钟，用户改系统时间、NTP 校时都不会让 15 秒变长或变短。
 - `declare_parameter<std::string>("log_path", "monitor_log.txt")` 让落盘路径可配（launch 里用 `parameters=[{'log_path': ...}]` 覆盖）。默认是**相对路径**，相对进程的工作目录；从 `~/launch_task_ws` 启动 launch，文件就落在 `~/launch_task_ws/monitor_log.txt`。
 - 订阅放在定时器之前：保证第一拍轮询开始时订阅已建立，不会漏掉启动瞬间的消息。
 - 100 ms 的 `ticker_` 是"信号→业务逻辑"的搬运工：轮询周期决定了收到 SIGINT 到真正退出之间最多 100 ms 的延迟，远小于 launch 默认 5 s 的 SIGTERM 升级超时，所以永远不会走到"被强杀"。
+- 第二条 banner 把退出策略写进日志：验收时不用翻代码，看到 `exit policy: 15 s lifetime or SIGINT` 就知道这台机器上的 monitor 会怎么退。
 
 **块 3：打开文件（append 模式 + 绝对路径回显）**
 
@@ -332,17 +339,30 @@ void on_message(const std_msgs::msg::String::SharedPtr msg)
 - `flush()` 每条都刷：即使进程随后被 SIGKILL，已收到的消息也已经落盘，验收时 `cat monitor_log.txt` 一定有内容。
 - 日志里打印 `log_abs_path_` 而不是 `log_path_`：给人看的是绝对路径，能直接复制去 `cat`。
 
-**块 5：轮询到标志位就优雅收尾**
+**块 5：两条退出路径都收敛到 `shutdown_gracefully()`**
 
 ```cpp
 void check_shutdown()
 {
-  if (g_shutdown_requested == 0) {
+  if (g_shutdown_requested != 0) {
+    shutdown_gracefully("SIGINT received");
     return;
   }
+  // 补充说明：monitor 必须能自己退出。到点就走，不等消息、不等 launch 来关。
+  if (std::chrono::steady_clock::now() - start_ >= kAutoExitAfter) {
+    shutdown_gracefully("15 s lifetime reached");
+  }
+}
+
+void shutdown_gracefully(const char * reason)
+{
+  if (shutting_down_) {
+    return;   // 两条退出路径可能同时命中，只走一次
+  }
+  shutting_down_ = true;
   RCLCPP_INFO(
     this->get_logger(),
-    "[monitor] shutting down gracefully (SIGINT received, %d messages logged)", received_);
+    "[monitor] shutting down gracefully (%s, %d messages logged)", reason, received_);
   if (log_.is_open()) {
     log_.flush();
     log_.close();
@@ -351,9 +371,10 @@ void check_shutdown()
 }
 ```
 
-- 先打印"graceful"，再关文件，最后 `shutdown()`：顺序反过来就可能出现"日志打了、文件没关"或"文件关了、日志还想再写"的情况。
-- 日志里带 `N messages logged`：截图里 `0 messages logged` 和 `10 messages logged` 正好对应 chain（monitor 启动太晚，没消息可收）与 stack（monitor 与 talker 同时在线）两种场景。
-- `rclcpp::shutdown()` 让 `main` 的 `spin` 返回 → `main` return 0 → launch 看到 `process has finished cleanly`，事件链才能继续往下走。
+- 两个触发器（SIGINT 标志位、15 秒到点）都收敛到同一个 `shutdown_gracefully()`：先打日志、再关文件、最后 `shutdown()`。顺序反过来就可能出现"日志打了、文件没关"或"文件关了、日志还想再写"。
+- `shutting_down_` 是幂等开关：两条路径可能在同一拍命中（比如刚好 15 秒时收到 SIGINT），只执行一次，否则会打两行日志、甚至对着已关闭的文件再 flush。
+- `reason` 进日志，是为了让截图自己会说话：`SIGINT received` 表示"被 launch 关掉的"，`15 s lifetime reached` 表示"自己到点退出的"。本项目两场运行各演示一条：chain 演示前者，stack 演示后者。
+- `rclcpp::shutdown()` 让 `main` 的 `spin` 返回 → `main` return 0 → launch 看到 `process has finished cleanly`，`OnProcessExit` 才会触发。**只打日志不退出，`OnProcessExit` 永远不会来，这是这次补充说明特意点出的坑。**
 
 **块 6：`main` 里"接管"SIGINT**
 
@@ -574,7 +595,7 @@ on_monitor_start = RegisterEventHandler(OnProcessStart(
 ```
 
 - `OnProcessStart` 在 monitor **已启动**（拿到 pid）时触发，比 `OnProcessExit` 更适合"启动后延时"这种需求：定时器的起点是"真正跑起来了"，不是"声明了这个 action"。
-- 为什么要主动关 monitor？任务书给了两条路："监听 monitor 退出事件，或在其启动后延时关闭它"。monitor 自己不会退出（它只等消息和信号），所以必须有外部力量给它一个寿命；这里的 5 s 就是"观察窗口"。
+- 为什么要主动关 monitor？任务书原文给了两条路："监听 monitor 退出事件，或在其启动后延时关闭它"。monitor 现在自带 15 秒自退兜底，但**事件链仍然会在 5 秒时提前关它**：一是把"事件关闭单个进程"这条路径演示出来（退出日志里是 `SIGINT received`，不是 `15 s lifetime reached`），二是不用为了看它退而把整场演示拖到 15 秒以后。
 - `period=monitor_lifetime` 默认 `'5.0'`。这一步之后，monitor 收到 SIGINT → 打 graceful 日志 → 退出码 0。
 
 **块 6：④ monitor 退出 → 整体 Shutdown**
@@ -614,6 +635,25 @@ return LaunchDescription([
 - 列表里是 `talker`、`listener` 和**四个 handler**，没有 `monitor` —— monitor 只作为事件处理器的动作出现。
 - 顺序有意义：`talker`、`listener` 先入列，保证它们在事件到达前就已启动；handler 注册在它们之后也无妨，因为 launch 的事件是异步派发的，事件到达时 handler 必然已注册。
 - 四个 `DeclareLaunchArgument` 让整条链的时间参数可调（例如 `monitor_delay:=0.5` 缩短演示时间），`--show-args` 可以列出全部。
+
+### 5.3 "关闭单个 listener"用的是哪个方案
+
+补充说明里说"launch 没有直接关闭单个 Node action 的 API"，这半句是对的：没有 `Shutdown(node)` 这种写法，`Shutdown` 事件只作用于**整个 launch**。但 launch 另有一个原生事件 `launch.events.process.SignalProcess`，专门"给某一个进程发一个信号"，launch 自己在 Ctrl+C 收尾时用的就是它（`launch/actions/execute_local.py` 里为 `SignalProcess` 注册了处理器，收到后对匹配的进程 `send_signal`）。
+
+所以本项目的做法属于补充说明里**方案 C 的思路**——`OnProcessExit(talker)` 触发一个事件、由 listener 侧响应退出；只是那个"自定义事件"换成了 launch 内置的 `SignalProcess`，listener 侧用 rclcpp 的 SIGINT 处理来响应：
+
+```python
+EmitEvent(event=SignalProcess(
+    signal_number=signal.SIGINT,
+    process_matcher=matches_action(listener),   # 按对象身份只匹配 listener
+))
+```
+
+为什么不用另外两个方案：
+
+- **方案 A**（listener 自己计数到 10 后退出）：要改节点语义，而任务书明确要求 listener"本身不会主动退出"——A 会把这条演示点抹掉，也就没法证明"是 launch 关的它"。
+- **方案 B**（`pkill -INT listener`）：靠进程名匹配，和 launch 的进程管理脱节，进程名重名就会误杀，属于 workaround。
+- **方案 C**（本项目）：事件由 launch 发、信号发给确切的进程对象（`matches_action` 比较的是同一个 `ExecuteProcess` 实例），listener 保持"不会自己退"的语义，退出码仍是 0，日志里还会留下 `sending signal 'SIGINT' to process[listener-2]` 作为证据。
 
 ---
 
@@ -682,9 +722,9 @@ ros2 topic list | grep chatter   # /demo/chatter
 
 ### 7.1 为什么需要这个文件
 
-`chain.launch.py` 里 monitor 是在 talker **退出之后**才启动的，那时 10 条消息早已发完 —— 所以 chain 那场运行里 `monitor_log.txt` 必然是空的（截图 03 里 `0 messages logged` 就是这个原因，这是**符合设计**的，不是 bug）。
+`chain.launch.py` 里 monitor 是在 talker **退出之后**才启动的，那时 10 条消息早已发完 —— 所以 chain 那场运行里 `monitor_log.txt` 必然是空的（截图 03 里 `0 messages logged` 就是这个原因，这是**符合设计**的，不是 bug）。补充说明也确认了这一点：验收第 4 条改为"在 basic 或单独 launch 中验证写文件，chain 只验证 monitor 的启动/关闭日志"。
 
-但验收要求"展示 `monitor_log.txt` 内容，证明 monitor 确实收到了消息"。于是需要一个 monitor 与 talker **同时在线**的场景 —— 顺便正好用来做挑战任务 6：把 `basic.launch.py` 作为子 launch 复用。
+所以落盘能力放在这里验证，而要验证它就需要一个 monitor 与 talker **同时在线**的场景 —— 顺便正好用来做挑战任务 6：把 `basic.launch.py` 作为子 launch 复用。
 
 ### 7.2 代码逐块解释
 
@@ -728,8 +768,9 @@ TimerAction(
 ),
 ```
 
-- `shutdown_after` 默认 `'15.0'`：talker 10 s 发完、listener 继续等，15 s 时统一 `Shutdown`。
-- `Shutdown` 会给所有进程发 SIGINT：listener 打 `exiting gracefully`，monitor 打 `shutting down gracefully (SIGINT received, 10 messages logged)` —— 这一行就是"monitor 确实收到了 10 条消息"的最直接证词。
+- `shutdown_after` 默认 `'20.0'`，刻意排在 monitor 的 15 秒寿命之后：talker 10 s 发完 10 条、monitor 记满 10 行，15 s 时 monitor **自己**退出，20 s 才统一 `Shutdown`。
+- 于是 monitor 的退出日志是 `shutting down gracefully (15 s lifetime reached, 10 messages logged)` —— 一条日志同时证明两件事：它确实收到了 10 条消息，而且它是**自己到点退的**，不是被 launch 掐掉的。
+- 20 s 的 `Shutdown` 只负责收剩下的 listener，日志里会出现 `listener received SIGINT from launch`。
 - 之后 `main` 里的 `cat monitor_log.txt` 展示落盘内容，10 行 `msg#0..9` 与 10 条消息一一对应。
 
 ---
@@ -765,7 +806,7 @@ launch 的事件机制只看得到进程——节点起来、退出、退出码�
 
 ![basic](docs/screenshots/02_basic.png)
 
-**03 `chain.launch.py`：整条事件链跑完并自行退出（exit code 0）**
+**03 `chain.launch.py`：整条事件链跑完并自行退出（monitor 由事件链关闭，exit code 0）**
 
 ![chain](docs/screenshots/03_chain.png)
 
@@ -777,7 +818,7 @@ launch 的事件机制只看得到进程——节点起来、退出、退出码�
 
 ![namespace](docs/screenshots/05_namespace.png)
 
-**06 `stack.launch.py`：组合式 launch + `monitor_log.txt` 十行落盘**
+**06 `stack.launch.py`：组合式 launch，monitor 记满 10 条后 15 s 自己退出，`monitor_log.txt` 十行落盘**
 
 ![stack](docs/screenshots/06_stack_and_log.png)
 
@@ -800,7 +841,9 @@ launch 的事件机制只看得到进程——节点起来、退出、退出码�
 | 进阶：`use_logger` + `IfCondition` 对比 | `chain.launch.py` | 截图 03 / 04 |
 | 挑战：`IncludeLaunchDescription` 复用 | `stack.launch.py` | 截图 06 |
 | 挑战：launch 事件 vs lifecycle | `docs/lifecycle-vs-launch-events.md` | README §9 |
-| `monitor_log.txt` 证明收到消息 | monitor 落盘 | 截图 06 底部 10 行 |
+| **补充说明**：monitor 启动满 15 s 自行退出 | `demo_monitor/src/monitor.cpp` | 截图 06：`15 s lifetime reached` + `process has finished cleanly` |
+| **补充说明**：SIGINT 后打印并退出 | 同上 | 截图 03：`SIGINT received` + `process has finished cleanly` |
+| **补充说明**：写文件改在 basic/单独 launch 验证 | `stack.launch.py` 的 `monitor_log.txt` | 截图 06 底部 10 行；chain 不承担 |
 
 ---
 
@@ -810,6 +853,21 @@ launch 的事件机制只看得到进程——节点起来、退出、退出码�
 2. **信号处理器里不能打日志**：`RCLCPP_INFO` 在信号上下文里可能死锁；本项目的 handler 只写 `volatile sig_atomic_t`，真正的收尾放在 100 ms 定时器里。
 3. **`std::signal` 必须在 `rclcpp::init` 之后调用**：否则会被 rclcpp 自己的 SIGINT 处理器覆盖掉，`[monitor] shutting down gracefully` 就不会出现。
 4. **`monitor_log.txt` 是相对路径**，相对进程工作目录。换目录启动 launch，文件就落在别处；启动日志里打印的绝对路径可以用来确认。
-5. **chain 里 monitor 收不到消息是设计使然**：它在 talker 退出之后才启动。要验证落盘能力看 `stack.launch.py`。
+5. **chain 里 monitor 收不到消息是设计使然**：它在 talker 退出之后才启动。补充说明也把验收 4 改成"在 basic 或单独 launch 里验证写文件"，落盘能力看 `stack.launch.py`。
 6. **`use_logger:=false` 必须有独立的 `Shutdown` 分支**：否则没有任何事件会结束 launch，会一直挂着。
 7. **`signal.SIGKILL` 不可用于"优雅关闭"**：杀进程不留 returncode 0，`process has finished cleanly` 不会出现，事件链语义就变了。
+8. **monitor 有两条退出路径**：SIGINT（被 launch 关）和 15 秒到点（自己退）。日志里的 `reason` 能区分：chain 打 `SIGINT received`，stack 打 `15 s lifetime reached`。如果只看到这行日志、却看不到紧随其后的 `process has finished cleanly`，说明 `rclcpp::shutdown()` 没被真正调用 —— 补充说明点名的就是这个坑。
+9. **只"打印"不退出，`OnProcessExit` 永远不来**：monitor 的关闭日志必须和 `rclcpp::shutdown()` 成对出现，否则整条事件链停在原地等一个永远不会发生的事件。
+
+---
+
+## 13. 按《补充说明》的修订记录
+
+补充说明发了四条，逐条对照本项目改了什么、证据在哪：
+
+| 补充说明要求 | 处理 | 证据 |
+| --- | --- | --- |
+| monitor 必须能自行退出（15 s 或 5 条消息，二选一，README 说明） | **选"启动满 15 秒"**：`kAutoExitAfter = 15s`，100 ms 定时器用 `steady_clock` 判断到点，到点打卡关文件后 `rclcpp::shutdown()` | 截图 06：`[monitor] exit policy: 15 s lifetime or SIGINT` 与 `shutting down gracefully (15 s lifetime reached, 10 messages logged)` |
+| 关闭 listener 需说明用哪个方案 | 采用**方案 C 的思路**：`OnProcessExit(talker)` 触发 launch 内置的 `SignalProcess`，按对象身份只给 listener 发 SIGINT（详见 §5.3） | 截图 03：`sending signal 'SIGINT' to process[listener-2]` → `listener received SIGINT from launch` → `process has finished cleanly` |
+| monitor 收不到消息的时序问题：验收 4 改为在 basic/单独 launch 验证写文件，chain 只验证启停日志 | 落盘改由 `stack.launch.py` 验证（10 行）；`chain.launch.py` 只演示启动/关闭日志 | 截图 06 底部 10 行；截图 03 无落盘要求 |
+| SIGINT 捕获后要打印**并退出**，不能只打印 | `shutdown_gracefully()` 统一做"打日志 → 关文件 → `rclcpp::shutdown()`"，两条退出路径都走它，`shutting_down_` 保证只执行一次 | 截图 03 / 06 都出现 `process has finished cleanly`（returncode 0） |

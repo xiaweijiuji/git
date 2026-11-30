@@ -41,13 +41,15 @@ reject /tmp/v_nolog.log 'monitor\] started'                 'use_logger:=false �
 expect /tmp/v_nolog.log 'skipping monitor'                  '走兜底收尾分支'
 expect /tmp/v_nolog.log 'listener received SIGINT from launch' 'listener 仍被关闭'
 
-echo "== 3) stack.launch.py + monitor_log.txt =="
+echo "== 3) stack.launch.py：monitor 自退 + 落盘 =="
 rm -f monitor_log.txt
-timeout 40 ros2 launch demo_bringup stack.launch.py > /tmp/v_stack.log 2>&1
+timeout 60 ros2 launch demo_bringup stack.launch.py > /tmp/v_stack.log 2>&1
 rc=$?
 echo "  exit code: $rc (期望 0)"
 [ "$rc" -eq 0 ] && ok "stack 自行结束且退出码 0" || bad "stack 退出码 $rc"
-expect /tmp/v_stack.log 'monitor\] shutting down gracefully \(SIGINT received, 10 messages logged\)' 'monitor 记满 10 条'
+expect /tmp/v_stack.log 'exit policy: 15 s lifetime'                       'banner 里写明了退出策略'
+expect /tmp/v_stack.log 'shutting down gracefully \(15 s lifetime reached, 10 messages logged\)' 'monitor 到 15 s 自己退出且记满 10 条'
+expect /tmp/v_stack.log 'monitor-3\]: process has finished cleanly'        'monitor 退出码 0（OnProcessExit 能触发）'
 [ "$(wc -l < monitor_log.txt 2>/dev/null || echo 0)" -eq 10 ] \
   && ok "monitor_log.txt 恰好 10 行" || bad "monitor_log.txt 行数不对"
 grep -q "msg#9: 'hello 9'" monitor_log.txt 2>/dev/null \
